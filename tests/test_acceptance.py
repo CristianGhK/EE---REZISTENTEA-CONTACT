@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import math
-import html
 from pathlib import Path
 import re
 
 import numpy as np
+import openpyxl
 import plotly.graph_objects as go
 import pytest
 
 from contact_lab.exports import (
     MeasurementRecord,
-    export_lab_report_html,
-    export_lab_report_markdown,
+    export_lab_report_excel,
     export_records_csv,
     record_from_operating_point,
     records_to_dataframe,
@@ -529,7 +529,7 @@ def test_plotly_figures_traces_axes_and_localization(lang: str):
 
 
 @pytest.mark.parametrize("lang", ["ro", "en"])
-def test_csv_markdown_and_html_exports_bilingual(lang: str):
+def test_csv_and_excel_exports_bilingual(lang: str):
     op_inc = evaluate_operating_point(
         "copper_clean", force_n=50.0, current_a=25.0, surface="oxidized", direction="increasing", peak_force_n=300.0
     )
@@ -579,20 +579,27 @@ def test_csv_markdown_and_html_exports_bilingual(lang: str):
         assert "Oxidată" in csv_text
 
     note = "Observație test: Rc↓ < Rc↑ confirmă histerezisul."
-    md = export_lab_report_markdown(records, op_dec, lang, student_notes=note)  # type: ignore[arg-type]
-    html_doc = export_lab_report_html(records, op_dec, lang, student_notes=note)  # type: ignore[arg-type]
+    xlsx_bytes = export_lab_report_excel(records, op_dec, lang, student_notes=note)  # type: ignore[arg-type]
     r_lbl = report_labels(lang)  # type: ignore[arg-type]
 
-    assert f"# {r_lbl['title']}" in md
-    assert r_lbl["hysteresis_heading"] in md
-    assert note in md
-    assert "Q1" in md and "Q6" in md
-
-    assert "<!DOCTYPE html>" in html_doc
-    assert f"<html lang=\"{lang}\">" in html_doc
-    assert r_lbl["title"] in html_doc
-    assert r_lbl["hysteresis_heading"] in html_doc
-    assert html.escape(note, quote=True) in html_doc
+    assert xlsx_bytes.startswith(b"PK\x03\x04")
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    assert wb.sheetnames == [
+        r_lbl["excel_sheet_measurements"],
+        r_lbl["excel_sheet_summary"],
+        r_lbl["excel_sheet_hysteresis"],
+    ]
+    all_cells = "\n".join(
+        str(val)
+        for ws in wb.worksheets
+        for row in ws.iter_rows(values_only=True)
+        for val in row
+        if val is not None
+    )
+    assert r_lbl["title"] in all_cells
+    assert r_lbl["hysteresis_heading"] in all_cells
+    assert note in all_cells
+    assert "Q1" in all_cells and "Q6" in all_cells
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +634,7 @@ def test_github_and_streamlit_cloud_deployment_readiness():
 
     # requirements.txt includes only runtime deps and excludes dev-only packages
     reqs = (root / "requirements.txt").read_text(encoding="utf-8").lower()
-    for pkg in ("streamlit", "plotly", "numpy", "pandas"):
+    for pkg in ("streamlit", "plotly", "numpy", "pandas", "openpyxl"):
         assert pkg in reqs
     for dev_pkg in ("pytest", "playwright"):
         assert dev_pkg not in reqs

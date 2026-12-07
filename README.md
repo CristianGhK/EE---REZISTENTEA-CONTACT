@@ -8,22 +8,22 @@ Students can vary the contact pressing force $F_c$, loading/unloading direction,
 
 ## Key Features
 
-- **Full Bilingual Experience (`RO` / `EN`)**: Single-click switching across the UI header, controls, KPI cards, animated schematic labels, Plotly chart titles/axes/legends, laboratory guide, student verification questions, and exported CSV/Markdown/HTML reports.
+- **Full Bilingual Experience (`RO` / `EN`)**: Single-click switching across the UI header, controls, KPI cards, interactive schematic labels, Plotly chart titles/axes/legends, laboratory guide, student verification questions, and exported CSV/Excel (`.xlsx`) reports.
 - **Stand Operating Ranges**:
   - **Lab Stand Mode (`0–50 A`)**: Mirrors the physical L4 test stand (`220 V / 6 V / 300 W` transformer, `0–50 A` current transducer, `5–500 N` micrometric screw + spring force transducer, PT100/thermocouples, cooling fan).
   - **Extended Mode (`0–500 A`)**: Explores high-current thermal stress and Kohlrausch limit exceedance.
 - **7 Contact Materials & 4 Surface Conditions**:
   - Standard laboratory contact materials (`Silver`, `Unoxidized Copper`, `Aluminum`, `Sintered Cu–W`, `Tinned Copper`, `Silver-plated Copper`) plus `Brass (CuZn37)` (`Holm / IEC reference`).
   - Surface states: `clean`, `lightly_tarnished`, `oxidized`, `severely_oxidized`.
-- **Animated Contact Schematic**: Dynamic SVG diagram showing electrode material colors/platings, spring compression & force arrow $F_c$, active micro-spots, surface oxide film thickness, animated current constriction streamlines scaled with $I$, cooling fan rotation, thermal glow halo, and thermometer bar.
+- **Interactive Animated Contact Schematic**: Clickable SVG diagram (via `st.components.v2`) showing electrode material colors/platings, spring compression & force arrow $F_c$, active micro-spots, surface oxide film thickness, animated current constriction streamlines scaled with $I$, cooling fan rotation, thermal glow halo, and thermometer bar — with actionable controls directly on the schematic (`↑ Creștere Fc` / `↓ Scădere Fc`, cooling fan ON/OFF, current `−`/`+`, material & surface selectors) fully synchronized with the sidebar.
 - **Interactive Real-Time Plots**:
-  - $R_c(F_c)$ with ascending curve $R_c^{\uparrow}$, unloading hysteresis branch $R_c^{\downarrow}$, logarithmic/linear toggle, operating point marker, and recorded student points overlay.
+  - $R_c(F_c)$ built progressively from the contact force values $F_c$ set by the student (ascending $R_c^{\uparrow}$ and descending hysteresis $R_c^{\downarrow}$ branches), with logarithmic/linear toggle, operating point marker, and recorded student points overlay.
   - $U_c(I)$ linear drop with admissible thermal threshold $U_{\text{limit}}$.
   - $T(t)$ thermal transient approaching steady state $\theta_c$ with $\tau_{\text{th}} = 12\ \text{s}$ (fan ON) or $35\ \text{s}$ (fan OFF) and $\theta_p$, $\Delta T = 10\ \text{K}$, $\theta_{\text{ad},c}$ reference lines.
 - **Student Laboratory Mode**:
   - Record single operating points or capture a complete ascending + descending hysteresis loop in one click.
   - Interactive measurement table with delete-last / clear controls and student observations box.
-  - Export UTF-8 BOM CSV (`.csv`), Markdown report (`.md`), and standalone printable HTML report (`.html`).
+  - Export UTF-8 BOM CSV (`.csv`) and formatted multi-sheet Excel laboratory report (`.xlsx`).
   - Complete bilingual L4 laboratory guide, hardware specifications, theory summary, and 6 verification questions with expandable hints and answer keys.
 
 ---
@@ -65,7 +65,7 @@ Grounded in classical electrical contact theory (Holm constriction & film resist
 │       ├── lab_guide.py                # Bilingual L4 procedure & student questions
 │       ├── schematic.py                # Animated SVG/HTML contact schematic generator
 │       ├── plots.py                    # Plotly Rc(Fc), Uc(I), T(t) figure builders
-│       ├── exports.py                  # MeasurementRecord, CSV, Markdown, and HTML exporters
+│       ├── exports.py                  # MeasurementRecord, CSV, and Excel (.xlsx) exporters
 │       └── ui.py                       # Streamlit UI, state clamping, callbacks
 └── tests/
     ├── test_materials.py
@@ -74,6 +74,7 @@ Grounded in classical electrical contact theory (Holm constriction & film resist
     ├── test_schematic.py
     ├── test_plots.py
     ├── test_exports.py
+    ├── test_ui_interactions.py
     ├── test_acceptance.py
     └── test_app_e2e.py
 ```
@@ -127,5 +128,5 @@ uv run pytest -v
 3. Set the deployment parameters:
    - **Main file path**: `app.py`
    - **Python version**: `3.12` (automatically detected from `.python-version`)
-   - **Dependencies**: `requirements.txt` (`streamlit`, `plotly`, `numpy`, `pandas`)
+   - **Dependencies**: `requirements.txt` (`streamlit`, `plotly`, `numpy`, `pandas`, `openpyxl`)
 4. Deploy — `app.py` automatically prepends `src/` to `sys.path`, so no editable package installation step is required.

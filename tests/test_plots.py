@@ -177,3 +177,76 @@ def test_plot_layout_reserves_legend_clearance_and_clean_theta_notation(lang: La
     tt_names = [tr.name for tr in tt_fig.data]
     assert any("θad,c" in name for name in tt_names)
     assert all("θad^c" not in name for name in tt_names)
+
+
+@pytest.mark.parametrize("lang", ["ro", "en"])
+@pytest.mark.parametrize("log_scale", [False, True])
+def test_build_rc_vs_force_progressive_empty_and_partial_curves(lang: Lang, log_scale: bool) -> None:
+    import numpy as np
+
+    mat = get_material("copper_clean")
+    op = evaluate_operating_point(mat, force_n=50.0, current_a=25.0, surface="clean")
+    labels = plot_labels(lang)
+
+    # 1. Initial empty state: NO pre-filled ascending or descending traces
+    fig_empty = build_rc_vs_force_figure(
+        None,
+        op,
+        lang,
+        recorded_points=[],
+        log_scale=log_scale,
+        show_curve_markers=True,
+        x_range=(0.0, 520.0),
+    )
+    assert [tr.name for tr in fig_empty.data] == [labels["rc_op_point"]]
+    assert fig_empty.layout.showlegend is True
+    assert list(fig_empty.layout.xaxis.range) == pytest.approx([0.0, 520.0])
+    assert len(fig_empty.layout.annotations) == 1
+    assert fig_empty.layout.annotations[0].text == labels["rc_empty_hint"]
+
+    # 2. Single ascending student-set Fc point -> marker only, empty hint cleared
+    op_75 = evaluate_operating_point(mat, force_n=75.0, current_a=25.0, surface="clean")
+    curves_one = {
+        "force_asc": np.array([75.0]),
+        "rc_asc": np.array([op_75.r_c_ohm]),
+        "force_desc": np.array([], dtype=float),
+        "rc_desc": np.array([], dtype=float),
+    }
+    fig_one = build_rc_vs_force_figure(
+        curves_one,
+        op_75,
+        lang,
+        log_scale=log_scale,
+        show_curve_markers=True,
+        x_range=(0.0, 520.0),
+    )
+    assert [tr.name for tr in fig_one.data] == [labels["rc_asc_trace"], labels["rc_op_point"]]
+    assert fig_one.data[0].mode == "markers"
+    assert len(fig_one.layout.annotations) == 0
+
+    # 3. Multiple ascending + descending student-set points -> lines+markers
+    op_150 = evaluate_operating_point(mat, force_n=150.0, current_a=25.0, surface="clean")
+    op_100_dec = evaluate_operating_point(
+        mat, force_n=100.0, current_a=25.0, surface="clean", direction="decreasing", peak_force_n=150.0
+    )
+    curves_both = {
+        "force_asc": np.array([75.0, 150.0]),
+        "rc_asc": np.array([op_75.r_c_ohm, op_150.r_c_ohm]),
+        "force_desc": np.array([100.0, 150.0]),
+        "rc_desc": np.array([op_100_dec.r_c_ohm, op_150.r_c_ohm]),
+    }
+    fig_both = build_rc_vs_force_figure(
+        curves_both,
+        op_100_dec,
+        lang,
+        log_scale=log_scale,
+        show_curve_markers=True,
+        x_range=(0.0, 520.0),
+    )
+    assert [tr.name for tr in fig_both.data] == [
+        labels["rc_asc_trace"],
+        labels["rc_desc_trace"],
+        labels["rc_op_point"],
+    ]
+    assert fig_both.data[0].mode == "lines+markers"
+    assert fig_both.data[1].mode == "lines+markers"

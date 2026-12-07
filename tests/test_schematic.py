@@ -10,7 +10,12 @@ import pytest
 from contact_lab.i18n import schematic_labels, status_label
 from contact_lab.materials import MATERIALS
 from contact_lab.physics import evaluate_operating_point
-from contact_lab.schematic import render_contact_schematic_html
+from contact_lab.schematic import (
+    SCHEMATIC_ACTION_IDS,
+    render_contact_schematic_css,
+    render_contact_schematic_html,
+    render_contact_schematic_svg,
+)
 
 
 def _extract_svg_element(html_doc: str) -> ET.Element:
@@ -154,3 +159,56 @@ def test_schematic_renders_all_seven_materials_and_both_languages() -> None:
         rendered_en.add(html_en)
 
     assert len(rendered_en) == 7
+
+
+@pytest.mark.parametrize("lang", ["ro", "en"])
+def test_schematic_exposes_interactive_action_targets_and_active_direction(lang: str) -> None:
+    op_inc = evaluate_operating_point("copper_clean", force_n=50.0, current_a=25.0, direction="increasing")
+    op_dec = evaluate_operating_point(
+        "copper_clean", force_n=50.0, current_a=25.0, direction="decreasing", peak_force_n=200.0
+    )
+
+    svg_markup_inc = render_contact_schematic_svg(op_inc, lang=lang)  # type: ignore[arg-type]
+    svg_markup_dec = render_contact_schematic_svg(op_dec, lang=lang)  # type: ignore[arg-type]
+
+    svg_inc = _extract_svg_element(svg_markup_inc)
+    svg_dec = _extract_svg_element(svg_markup_dec)
+
+    action_nodes = [el for el in svg_inc.iter() if "data-action" in el.attrib]
+    found_actions = {el.attrib["data-action"] for el in action_nodes}
+    assert set(SCHEMATIC_ACTION_IDS) == found_actions
+
+    for node in action_nodes:
+        assert node.attrib.get("role") == "button"
+        assert node.attrib.get("tabindex") == "0"
+        assert node.attrib.get("aria-label", "").strip() != ""
+        title_el = node.find("title")
+        assert title_el is not None and (title_el.text or "").strip() != ""
+
+    # Verify active force button indicator flips cleanly with direction
+    inc_btn_on_inc = next(el for el in svg_inc.iter() if el.attrib.get("id") == "btn-force-inc")
+    dec_btn_on_inc = next(el for el in svg_inc.iter() if el.attrib.get("id") == "btn-force-dec")
+    assert inc_btn_on_inc.attrib.get("data-active") == "true"
+    assert dec_btn_on_inc.attrib.get("data-active") == "false"
+
+    inc_btn_on_dec = next(el for el in svg_dec.iter() if el.attrib.get("id") == "btn-force-inc")
+    dec_btn_on_dec = next(el for el in svg_dec.iter() if el.attrib.get("id") == "btn-force-dec")
+    assert inc_btn_on_dec.attrib.get("data-active") == "false"
+    assert dec_btn_on_dec.attrib.get("data-active") == "true"
+
+    css = render_contact_schematic_css(360)
+    assert ".svg-btn" in css
+    assert "cursor: pointer" in css
+
+
+def test_schematic_thermometer_compacts_extreme_temperatures_while_preserving_telemetry() -> None:
+    op_extreme = evaluate_operating_point("cu_w", force_n=5.0, current_a=500.0, surface="severely_oxidized")
+    assert op_extreme.theta_c_c >= 10000.0
+    svg = _extract_svg_element(render_contact_schematic_svg(op_extreme, lang="ro"))
+    gauge = next(el for el in svg.iter() if el.attrib.get("id") == "thermometer-gauge")
+    gauge_texts = [t.text or "" for t in gauge.findall("text")]
+    assert any("k°C" in txt for txt in gauge_texts)
+    # Full precision remains in the wide bottom Temp. θc telemetry card
+    strip = next(el for el in svg.iter() if el.attrib.get("id") == "telemetry-strip")
+    strip_texts = [t.text or "" for t in strip.findall("text")]
+    assert f"{op_extreme.theta_c_c:.1f} °C" in strip_texts

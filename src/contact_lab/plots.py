@@ -53,6 +53,7 @@ def _apply_common_layout(
             size=12.5,
             color="#1e293b",
         ),
+        showlegend=True,
         legend=dict(
             orientation="h",
             yanchor="top",
@@ -100,37 +101,54 @@ def _extract_recorded_point(
 
 
 def build_rc_vs_force_figure(
-    curves: dict[str, np.ndarray],
+    curves: dict[str, np.ndarray] | None,
     op: ContactOperatingPoint,
     lang: Lang,
     recorded_points: Sequence[MeasurementRecord | Mapping[str, Any]] | None = None,
     log_scale: bool = False,
+    *,
+    show_curve_markers: bool = False,
+    x_range: tuple[float, float] | None = None,
 ) -> go.Figure:
     """Build interactive Plotly figure for Rc(Fc) ascending, descending hysteresis, and points."""
     labels = plot_labels(lang)
     fig = go.Figure()
+    curve_map = curves or {}
 
-    force_asc = np.asarray(curves["force_asc"], dtype=float)
-    rc_asc_mohm = np.asarray(curves["rc_asc"], dtype=float) * 1000.0
-    fig.add_trace(
-        go.Scatter(
-            x=force_asc,
-            y=rc_asc_mohm,
-            mode="lines",
-            name=labels["rc_asc_trace"],
-            line=dict(color="#1d4ed8", width=2.8),
-            hovertemplate=(
-                f"{labels['rc_asc_trace']}<br>"
-                "Fc: %{x:.2f} N<br>"
-                "Rc: %{y:.4f} mΩ<extra></extra>"
-            ),
+    force_asc = np.asarray(curve_map.get("force_asc", np.array([], dtype=float)), dtype=float)
+    rc_asc_mohm = np.asarray(curve_map.get("rc_asc", np.array([], dtype=float)), dtype=float) * 1000.0
+    if len(force_asc) >= 1 and len(rc_asc_mohm) == len(force_asc):
+        if len(force_asc) == 1:
+            asc_mode = "markers"
+        elif show_curve_markers:
+            asc_mode = "lines+markers"
+        else:
+            asc_mode = "lines"
+        fig.add_trace(
+            go.Scatter(
+                x=force_asc,
+                y=rc_asc_mohm,
+                mode=asc_mode,
+                name=labels["rc_asc_trace"],
+                line=dict(color="#1d4ed8", width=2.8),
+                marker=dict(color="#1d4ed8", size=8, symbol="circle", line=dict(width=1.2, color="#ffffff")),
+                hovertemplate=(
+                    f"{labels['rc_asc_trace']}<br>"
+                    "Fc: %{x:.2f} N<br>"
+                    "Rc: %{y:.4f} mΩ<extra></extra>"
+                ),
+            )
         )
-    )
 
-    force_desc = np.asarray(curves.get("force_desc", np.array([], dtype=float)), dtype=float)
-    rc_desc_mohm = np.asarray(curves.get("rc_desc", np.array([], dtype=float)), dtype=float) * 1000.0
+    force_desc = np.asarray(curve_map.get("force_desc", np.array([], dtype=float)), dtype=float)
+    rc_desc_mohm = np.asarray(curve_map.get("rc_desc", np.array([], dtype=float)), dtype=float) * 1000.0
     if len(force_desc) >= 1 and len(rc_desc_mohm) == len(force_desc):
-        desc_mode = "markers" if len(force_desc) == 1 else "lines"
+        if len(force_desc) == 1:
+            desc_mode = "markers"
+        elif show_curve_markers:
+            desc_mode = "lines+markers"
+        else:
+            desc_mode = "lines"
         fig.add_trace(
             go.Scatter(
                 x=force_desc,
@@ -138,7 +156,7 @@ def build_rc_vs_force_figure(
                 mode=desc_mode,
                 name=labels["rc_desc_trace"],
                 line=dict(color="#0d9488", width=2.5, dash="dash"),
-                marker=dict(color="#0d9488", size=9, symbol="diamond"),
+                marker=dict(color="#0d9488", size=9, symbol="diamond", line=dict(width=1.2, color="#ffffff")),
                 hovertemplate=(
                     f"{labels['rc_desc_trace']}<br>"
                     "Fc: %{x:.2f} N<br>"
@@ -147,6 +165,7 @@ def build_rc_vs_force_figure(
             )
         )
 
+    has_recorded = bool(recorded_points)
     if recorded_points:
         rec_forces: list[float] = []
         rec_rc_mohm: list[float] = []
@@ -181,10 +200,11 @@ def build_rc_vs_force_figure(
 
     op_color = _status_color(op.thermal_status)
     op_dir_lbl = direction_label(lang, op.direction)
+    op_rc_mohm = op.r_c_ohm * 1000.0
     fig.add_trace(
         go.Scatter(
             x=[op.force_n],
-            y=[op.r_c_ohm * 1000.0],
+            y=[op_rc_mohm],
             mode="markers",
             name=labels["rc_op_point"],
             marker=dict(
@@ -202,13 +222,36 @@ def build_rc_vs_force_figure(
         )
     )
 
-    return _apply_common_layout(
+    fig = _apply_common_layout(
         fig,
         title=labels["rc_title"],
         x_title=labels["rc_x_axis"],
         y_title=labels["rc_y_axis"],
         y_type="log" if log_scale else "linear",
     )
+
+    if x_range is not None:
+        fig.update_xaxes(range=[float(x_range[0]), float(x_range[1])])
+
+    if len(force_asc) == 0 and len(force_desc) == 0 and not has_recorded:
+        if not log_scale:
+            y_upper = max(op_rc_mohm * 2.1, 0.05)
+            fig.update_yaxes(range=[0.0, y_upper])
+        fig.add_annotation(
+            text=labels["rc_empty_hint"],
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.88,
+            showarrow=False,
+            font=dict(size=12, color="#475569"),
+            bgcolor="rgba(248, 250, 252, 0.94)",
+            bordercolor="#cbd5e1",
+            borderwidth=1,
+            borderpad=7,
+        )
+
+    return fig
 
 
 def build_uc_vs_current_figure(

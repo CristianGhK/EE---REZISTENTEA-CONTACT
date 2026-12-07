@@ -67,6 +67,7 @@ def test_spec_required_keys_in_all_typed_helpers(lang: Lang) -> None:
         "rc_desc_trace",
         "rc_op_point",
         "rc_recorded_points",
+        "rc_empty_hint",
         "uc_title",
         "uc_x_axis",
         "uc_y_axis",
@@ -112,10 +113,18 @@ def test_spec_required_keys_in_all_typed_helpers(lang: Lang) -> None:
         "no_measurements",
         "hysteresis_heading",
         "hysteresis_summary",
+        "hysteresis_no_pairs",
         "notes_heading",
         "questions_heading",
         "yes",
         "no",
+        "excel_sheet_measurements",
+        "excel_sheet_summary",
+        "excel_sheet_hysteresis",
+        "excel_parameter_col",
+        "excel_value_col",
+        "excel_topic_col",
+        "excel_question_col",
     }
     required_schematic_keys = {
         "fixed_contact",
@@ -132,6 +141,13 @@ def test_spec_required_keys_in_all_typed_helpers(lang: Lang) -> None:
         "voltage_label",
         "asc_badge",
         "desc_badge",
+        "tip_force_inc",
+        "tip_force_dec",
+        "tip_toggle_fan",
+        "tip_cycle_material",
+        "tip_cycle_surface",
+        "tip_current_inc",
+        "tip_current_dec",
     }
     required_ui_keys = {
         "app_title",
@@ -161,6 +177,8 @@ def test_spec_required_keys_in_all_typed_helpers(lang: Lang) -> None:
         "kpi_status",
         "plots_header",
         "log_scale_label",
+        "clear_rc_plot_btn",
+        "rc_points_count_label",
         "tab_rc",
         "tab_uc",
         "tab_tt",
@@ -171,8 +189,7 @@ def test_spec_required_keys_in_all_typed_helpers(lang: Lang) -> None:
         "delete_last_btn",
         "clear_table_btn",
         "export_csv_btn",
-        "export_md_btn",
-        "export_html_btn",
+        "export_excel_btn",
         "notes_label",
         "empty_table_msg",
     }
@@ -188,6 +205,8 @@ def test_spec_required_keys_in_all_typed_helpers(lang: Lang) -> None:
     assert required_report_keys <= set(r_labels.keys())
     assert required_schematic_keys <= set(s_labels.keys())
     assert required_ui_keys <= set(u_labels.keys())
+    assert "export_md_btn" not in u_labels
+    assert "export_html_btn" not in u_labels
 
     for mapping in (p_labels, e_headers, r_labels, s_labels, u_labels):
         for k, v in mapping.items():

@@ -1,4 +1,4 @@
-"""Animated, classroom-grade SVG/HTML electrical contact schematic generator."""
+"""Animated, interactive classroom-grade SVG/HTML electrical contact schematic generator."""
 
 from __future__ import annotations
 
@@ -16,6 +16,16 @@ from contact_lab.i18n import (
 )
 from contact_lab.materials import SurfaceCondition, get_material
 from contact_lab.physics import ContactOperatingPoint, ThermalStatus
+
+SCHEMATIC_ACTION_IDS: tuple[str, ...] = (
+    "force_inc",
+    "force_dec",
+    "toggle_fan",
+    "current_inc",
+    "current_dec",
+    "cycle_material",
+    "cycle_surface",
+)
 
 
 @dataclass(frozen=True)
@@ -125,6 +135,14 @@ def _format_uc(u_v: float) -> str:
     return f"{u_v * 1e3:.2f} mV"
 
 
+def _format_thermo_temp(theta_c: float) -> str:
+    if theta_c >= 10000.0:
+        return f"{theta_c / 1000.0:.0f}k°C"
+    if theta_c >= 1000.0:
+        return f"{theta_c / 1000.0:.1f}k°C"
+    return f"{theta_c:.1f} °C"
+
+
 def _build_spring_path(x_start: float, x_end: float, y_center: float, coils: int = 8, amp: float = 15.0) -> str:
     span = max(24.0, x_end - x_start)
     lead = 8.0
@@ -142,7 +160,10 @@ def _build_spring_path(x_start: float, x_end: float, y_center: float, coils: int
 
 def _compute_microspots(force_n: float, spot_count_ratio: float) -> list[tuple[float, float]]:
     """Return list of (y_center, half_height) for active metallic micro-spots."""
-    force_norm = min(1.0, max(0.0, (math.log10(max(force_n, 1.0)) - math.log10(5.0)) / (math.log10(500.0) - math.log10(5.0))))
+    force_norm = min(
+        1.0,
+        max(0.0, (math.log10(max(force_n, 1.0)) - math.log10(5.0)) / (math.log10(500.0) - math.log10(5.0))),
+    )
     base_count = 3 + round(force_norm * 3.0)
     if spot_count_ratio > 1.08:
         base_count += 1
@@ -158,15 +179,103 @@ def _compute_microspots(force_n: float, spot_count_ratio: float) -> list[tuple[f
     return [(y, spot_half_h) for y in ys]
 
 
-def render_contact_schematic_html(
-    op: ContactOperatingPoint,
-    lang: Lang,
-    height_px: int = 360,
-) -> str:
-    """Render a self-contained animated HTML/SVG contact cross-section schematic."""
+def render_contact_schematic_css(height_px: int = 360) -> str:
+    """Return CSS rules shared by standalone HTML and interactive Streamlit v2 component."""
     if height_px <= 0:
         raise ValueError(f"height_px must be > 0, got {height_px!r}")
+    return f"""
+  html, body {{
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #0f172a;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }}
+  .schematic-wrap {{
+    width: 100%;
+    height: {height_px}px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 12px;
+    overflow: hidden;
+    background: radial-gradient(circle at 46% 45%, #1e293b 0%, #0f172a 75%);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }}
+  svg {{
+    width: 100%;
+    height: 100%;
+    max-height: {height_px}px;
+    display: block;
+  }}
+  .current-stream {{
+    stroke-dasharray: 10 12;
+  }}
+  .current-stream.idle {{
+    stroke-dasharray: 4 7;
+    animation: none;
+  }}
+  @keyframes currentFlow {{
+    from {{ stroke-dashoffset: 44; }}
+    to {{ stroke-dashoffset: 0; }}
+  }}
+  .fan-rotor {{
+    transform-origin: 410px 82px;
+  }}
+  .fan-rotor.spinning {{
+    animation: fanSpin 0.95s linear infinite;
+  }}
+  .fan-rotor.stopped {{
+    animation: none;
+  }}
+  @keyframes fanSpin {{
+    from {{ transform: rotate(0deg); }}
+    to {{ transform: rotate(360deg); }}
+  }}
+  .critical-pulse {{
+    animation: thermalPulse 1.1s ease-in-out infinite alternate;
+  }}
+  @keyframes thermalPulse {{
+    from {{ transform: scale(0.95); opacity: 0.72; }}
+    to {{ transform: scale(1.12); opacity: 1.0; }}
+  }}
+  .svg-btn {{
+    cursor: pointer;
+    outline: none;
+  }}
+  .svg-btn .btn-bg {{
+    transition: filter 150ms ease, stroke 150ms ease, stroke-width 150ms ease;
+  }}
+  @media (hover: hover) and (pointer: fine) {{
+    .svg-btn:hover .btn-bg {{
+      filter: brightness(1.25);
+      stroke: #7dd3fc;
+    }}
+  }}
+  .svg-btn:focus-visible .btn-bg {{
+    stroke: #7dd3fc;
+    stroke-width: 2;
+  }}
+  .svg-btn:active .btn-bg {{
+    filter: brightness(0.88);
+  }}
+  @media (prefers-reduced-motion: reduce) {{
+    .current-stream.active,
+    .fan-rotor.spinning,
+    .critical-pulse {{
+      animation: none !important;
+    }}
+  }}
+"""
 
+
+def render_contact_schematic_svg(
+    op: ContactOperatingPoint,
+    lang: Lang,
+) -> str:
+    """Render the interactive contact cross-section SVG wrapped in `.schematic-wrap`."""
     mat = get_material(op.material_id)
     palette = _MATERIAL_PALETTES.get(op.material_id, _MATERIAL_PALETTES["copper_clean"])
     oxide = _OXIDE_STYLES[op.surface]
@@ -241,13 +350,28 @@ def render_contact_schematic_html(
     fan_badge_text = labels["fan_on"] if op.fan_on else labels["fan_off"]
     fan_badge_fill = "#065f46" if op.fan_on else "#334155"
     fan_badge_stroke = "#34d399" if op.fan_on else "#64748b"
+    fan_dot_fill = "#34d399" if op.fan_on else "#94a3b8"
     airflow_opacity = "0.75" if op.fan_on else "0.12"
+
+    # Force button active vs standby styling
+    inc_active = op.direction == "increasing"
+    dec_active = op.direction == "decreasing"
+    inc_fill = "#0c4a6e" if inc_active else "#111c33"
+    inc_stroke = "#38bdf8" if inc_active else "#334155"
+    inc_stroke_w = "1.6" if inc_active else "1.1"
+    inc_text_fill = "#e0f2fe" if inc_active else "#94a3b8"
+
+    dec_fill = "#134e4a" if dec_active else "#111c33"
+    dec_stroke = "#2dd4bf" if dec_active else "#334155"
+    dec_stroke_w = "1.6" if dec_active else "1.1"
+    dec_text_fill = "#ccfbf1" if dec_active else "#94a3b8"
 
     # Localized escaped strings
     mat_txt = _esc(material_label(lang, mat))
     surf_txt = _esc(surface_label(lang, op.surface))
     status_txt = _esc(status_label(lang, op.thermal_status))
-    dir_badge = _esc(labels["asc_badge"] if op.direction == "increasing" else labels["desc_badge"])
+    asc_badge = _esc(labels["asc_badge"])
+    desc_badge = _esc(labels["desc_badge"])
     dir_title = _esc(direction_label(lang, op.direction))
     fixed_txt = _esc(labels["fixed_contact"])
     moving_txt = _esc(labels["moving_contact"])
@@ -255,11 +379,20 @@ def render_contact_schematic_html(
     interface_txt = _esc(labels["clean_interface"] if op.surface == "clean" else labels["oxide_film"])
     fan_txt = _esc(fan_badge_text)
 
+    tip_force_inc = _esc(labels["tip_force_inc"])
+    tip_force_dec = _esc(labels["tip_force_dec"])
+    tip_toggle_fan = _esc(labels["tip_toggle_fan"])
+    tip_cycle_material = _esc(labels["tip_cycle_material"])
+    tip_cycle_surface = _esc(labels["tip_cycle_surface"])
+    tip_current_inc = _esc(labels["tip_current_inc"])
+    tip_current_dec = _esc(labels["tip_current_dec"])
+
     force_val_txt = _esc(f"{op.force_n:.1f} N")
     current_val_txt = _esc(f"{op.current_a:.1f} A")
     rc_val_txt = _esc(_format_rc(op.r_c_ohm))
     uc_val_txt = _esc(_format_uc(op.u_c_v))
     temp_val_txt = _esc(f"{op.theta_c_c:.1f} °C")
+    thermo_temp_txt = _esc(_format_thermo_temp(op.theta_c_c))
 
     force_hdr = _esc(labels["force_label"])
     current_hdr = _esc(labels["current_label"])
@@ -275,10 +408,10 @@ def render_contact_schematic_html(
             '<rect x="416" y="138" width="10" height="64" rx="2" fill="url(#capGrad)" />'
         )
         cap_defs = (
-            f'<linearGradient id="capGrad" x1="0" y1="0" x2="0" y2="1">'
+            '<linearGradient id="capGrad" x1="0" y1="0" x2="0" y2="1">'
             f'<stop offset="0%" stop-color="{palette.cap_light}"/>'
             f'<stop offset="100%" stop-color="{palette.cap_dark}"/>'
-            f"</linearGradient>"
+            "</linearGradient>"
         )
     else:
         cap_defs = ""
@@ -320,10 +453,15 @@ def render_contact_schematic_html(
         )
     spots_svg = "\n        ".join(spots_svg_parts)
 
-    # Streamline paths
+    # Streamline paths with inline animation speed so both standalone HTML and v2 component animate dynamically
     stream_svg_parts = []
     for idx, d in enumerate(streamline_paths):
         delay = f"-{idx * 0.14:.2f}s" if current_active else "0s"
+        anim_style = (
+            f"animation: currentFlow {flow_duration_s:.3f}s linear infinite; animation-delay: {delay};"
+            if current_active
+            else "animation: none;"
+        )
         stream_svg_parts.append(
             f'<path d="{d}" fill="none" stroke="#0ea5e9" stroke-opacity="{stream_opacity * 0.38:.2f}" '
             f'stroke-width="{stream_width + 1.4:.1f}" stroke-linecap="round" />'
@@ -331,7 +469,7 @@ def render_contact_schematic_html(
         stream_svg_parts.append(
             f'<path d="{d}" class="{pulse_class}" fill="none" stroke="#7dd3fc" '
             f'stroke-opacity="{stream_opacity:.2f}" stroke-width="{stream_width:.1f}" '
-            f'stroke-linecap="round" style="animation-delay: {delay};" />'
+            f'stroke-linecap="round" style="{anim_style}" />'
         )
     streamlines_svg = "\n        ".join(stream_svg_parts)
 
@@ -342,76 +480,7 @@ def render_contact_schematic_html(
         for k in range(6)
     )
 
-    flow_css = (
-        f"animation: currentFlow {flow_duration_s:.3f}s linear infinite;"
-        if current_active
-        else "animation: none;"
-    )
-
-    return f"""<!DOCTYPE html>
-<html lang="{_esc(lang)}">
-<head>
-<meta charset="utf-8" />
-<style>
-  html, body {{
-    margin: 0;
-    padding: 0;
-    overflow: hidden;
-    background: #0f172a;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  }}
-  .schematic-wrap {{
-    width: 100%;
-    height: {height_px}px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: radial-gradient(circle at 46% 45%, #1e293b 0%, #0f172a 75%);
-  }}
-  svg {{
-    width: 100%;
-    height: 100%;
-    max-height: {height_px}px;
-    display: block;
-  }}
-  .current-stream {{
-    stroke-dasharray: 10 12;
-  }}
-  .current-stream.active {{
-    {flow_css}
-  }}
-  .current-stream.idle {{
-    stroke-dasharray: 4 7;
-    animation: none;
-  }}
-  @keyframes currentFlow {{
-    from {{ stroke-dashoffset: 44; }}
-    to {{ stroke-dashoffset: 0; }}
-  }}
-  .fan-rotor {{
-    transform-origin: 410px 82px;
-  }}
-  .fan-rotor.spinning {{
-    animation: fanSpin 0.95s linear infinite;
-  }}
-  .fan-rotor.stopped {{
-    animation: none;
-  }}
-  @keyframes fanSpin {{
-    from {{ transform: rotate(0deg); }}
-    to {{ transform: rotate(360deg); }}
-  }}
-  .critical-pulse {{
-    animation: thermalPulse 1.1s ease-in-out infinite alternate;
-  }}
-  @keyframes thermalPulse {{
-    from {{ transform: scale(0.95); opacity: 0.72; }}
-    to {{ transform: scale(1.12); opacity: 1.0; }}
-  }}
-</style>
-</head>
-<body>
-<div class="schematic-wrap">
+    return f"""<div class="schematic-wrap">
   <svg viewBox="0 0 920 360" preserveAspectRatio="xMidYMid meet" role="img"
        aria-label="{mat_txt} — {surf_txt}"
        data-material="{_esc(op.material_id)}"
@@ -456,22 +525,50 @@ def render_contact_schematic_html(
     <!-- Top HUD Bar -->
     <g id="hud-top">
       <rect x="14" y="8" width="892" height="34" rx="8" fill="#111c33" stroke="#24344d" stroke-width="1" />
-      <text x="28" y="29" fill="#f8fafc" font-size="13.5" font-weight="700">{mat_txt}</text>
-      <text x="275" y="29" fill="#94a3b8" font-size="12" font-weight="500">• {surf_txt}</text>
 
-      <!-- Fan status pill -->
-      <rect x="546" y="13" width="152" height="24" rx="12" fill="{fan_badge_fill}" stroke="{fan_badge_stroke}" stroke-width="1" />
-      <text x="622" y="29" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="600">{fan_txt}</text>
+      <!-- Clickable Material pill -->
+      <g id="btn-material" class="svg-btn" data-action="cycle_material" role="button" tabindex="0"
+         aria-label="{tip_cycle_material}">
+        <title>{tip_cycle_material}</title>
+        <rect class="btn-bg" x="20" y="13" width="236" height="24" rx="12"
+              fill="#172542" stroke="#334155" stroke-width="1" />
+        <text x="32" y="29" fill="#f8fafc" font-size="11.5" font-weight="700">{mat_txt}</text>
+        <text x="245" y="29" text-anchor="end" fill="#7dd3fc" font-size="10.5" font-weight="700">▾</text>
+      </g>
 
-      <!-- Thermal status pill -->
-      <rect x="708" y="13" width="186" height="24" rx="12" fill="{badge_bg}" stroke="{accent_color}" stroke-width="1.2" />
-      <circle cx="722" cy="25" r="4.5" fill="{glow_color}" />
-      <text x="807" y="29" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">{status_txt}</text>
+      <!-- Clickable Surface pill -->
+      <g id="btn-surface" class="svg-btn" data-action="cycle_surface" role="button" tabindex="0"
+         aria-label="{tip_cycle_surface}">
+        <title>{tip_cycle_surface}</title>
+        <rect class="btn-bg" x="264" y="13" width="272" height="24" rx="12"
+              fill="#172542" stroke="#334155" stroke-width="1" />
+        <text x="276" y="29" fill="#cbd5e1" font-size="11.2" font-weight="600">{surf_txt}</text>
+        <text x="525" y="29" text-anchor="end" fill="#7dd3fc" font-size="10.5" font-weight="700">▾</text>
+      </g>
+
+      <!-- Clickable Fan status pill -->
+      <g id="btn-fan-pill" class="svg-btn" data-action="toggle_fan" role="button" tabindex="0"
+         aria-label="{tip_toggle_fan}">
+        <title>{tip_toggle_fan}</title>
+        <rect class="btn-bg" x="544" y="13" width="154" height="24" rx="12"
+              fill="{fan_badge_fill}" stroke="{fan_badge_stroke}" stroke-width="1.2" />
+        <circle cx="558" cy="25" r="3.8" fill="{fan_dot_fill}" />
+        <text x="627" y="29" text-anchor="middle" fill="#f8fafc" font-size="11.2" font-weight="700">{fan_txt}</text>
+      </g>
+
+      <!-- Thermal status pill (read-only indicator) -->
+      <g id="thermal-status-pill">
+        <rect x="706" y="13" width="192" height="24" rx="12" fill="{badge_bg}" stroke="{accent_color}" stroke-width="1.2" />
+        <circle cx="720" cy="25" r="4.5" fill="{glow_color}" />
+        <text x="807" y="29" text-anchor="middle" fill="#f8fafc" font-size="11.2" font-weight="700">{status_txt}</text>
+      </g>
     </g>
 
-    <!-- Cooling Fan Assembly (above contact zone) -->
-    <g id="cooling-fan">
-      <circle cx="410" cy="82" r="23" fill="#1e293b" stroke="{fan_badge_stroke}" stroke-width="1.5" />
+    <!-- Interactive Cooling Fan Assembly (above contact zone) -->
+    <g id="cooling-fan" class="svg-btn" data-action="toggle_fan" role="button" tabindex="0"
+       aria-label="{tip_toggle_fan}">
+      <title>{tip_toggle_fan}</title>
+      <circle class="btn-bg" cx="410" cy="82" r="23" fill="#1e293b" stroke="{fan_badge_stroke}" stroke-width="1.6" />
       <g class="{fan_rotor_class}">
         <path d="M 410 82 C 403 68, 417 62, 414 78 Z" fill="#cbd5e1" />
         <path d="M 410 82 C 424 75, 430 89, 414 86 Z" fill="#cbd5e1" />
@@ -487,14 +584,30 @@ def render_contact_schematic_html(
       </g>
     </g>
 
-    <!-- Dynamic Force Arrow & Direction Badge -->
+    <!-- Dynamic Force Arrow & Interactive Direction/Step Buttons -->
     <g id="force-indicator">
-      <rect x="536" y="60" width="132" height="22" rx="6" fill="#0f2942" stroke="#38bdf8" stroke-width="1" />
-      <text x="602" y="75" text-anchor="middle" fill="#bae6fd" font-size="11.5" font-weight="700">{dir_badge}<title>{dir_title}</title></text>
-      <line x1="{force_arrow_x1:.1f}" y1="98" x2="{force_arrow_x2:.1f}" y2="98"
+      <g id="btn-force-dec" class="svg-btn" data-action="force_dec" data-active="{str(dec_active).lower()}"
+         role="button" tabindex="0" aria-label="{tip_force_dec}">
+        <title>{tip_force_dec}</title>
+        <rect class="btn-bg" x="480" y="56" width="154" height="25" rx="7"
+              fill="{dec_fill}" stroke="{dec_stroke}" stroke-width="{dec_stroke_w}" />
+        <text x="557" y="72.5" text-anchor="middle" fill="{dec_text_fill}" font-size="11.3" font-weight="700">{desc_badge}</text>
+      </g>
+
+      <g id="btn-force-inc" class="svg-btn" data-action="force_inc" data-active="{str(inc_active).lower()}"
+         role="button" tabindex="0" aria-label="{tip_force_inc}">
+        <title>{tip_force_inc}</title>
+        <rect class="btn-bg" x="642" y="56" width="154" height="25" rx="7"
+              fill="{inc_fill}" stroke="{inc_stroke}" stroke-width="{inc_stroke_w}" />
+        <text x="719" y="72.5" text-anchor="middle" fill="{inc_text_fill}" font-size="11.3" font-weight="700">{asc_badge}</text>
+      </g>
+
+      <line x1="{force_arrow_x1:.1f}" y1="96" x2="{force_arrow_x2:.1f}" y2="96"
             stroke="#38bdf8" stroke-width="{2.5 + force_norm * 2.5:.1f}"
-            marker-end="url(#forceHead)" />
-      <text x="{(force_arrow_x1 + force_arrow_x2) / 2.0:.1f}" y="114" text-anchor="middle"
+            marker-end="url(#forceHead)">
+        <title>{dir_title}</title>
+      </line>
+      <text x="{(force_arrow_x1 + force_arrow_x2) / 2.0:.1f}" y="117" text-anchor="middle"
             fill="#e0f2fe" font-size="11.5" font-weight="700">Fc = {force_val_txt}</text>
     </g>
 
@@ -559,10 +672,15 @@ def render_contact_schematic_html(
     <g id="stage-captions">
       <text x="235" y="234" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">{fixed_txt}</text>
       <text x="505" y="234" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">{moving_txt}</text>
-      <text x="235" y="254" text-anchor="middle" fill="#38bdf8" font-size="10.8" font-weight="500">── {lines_txt}</text>
+      <text x="200" y="255" text-anchor="middle" fill="#38bdf8" font-size="10.8" font-weight="500">── {lines_txt}</text>
 
-      <rect x="330" y="241" width="160" height="21" rx="6" fill="{interface_badge_fill}" stroke="{interface_badge_stroke}" stroke-width="1" />
-      <text x="410" y="255" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="600">{interface_txt}</text>
+      <g id="btn-interface" class="svg-btn" data-action="cycle_surface" role="button" tabindex="0"
+         aria-label="{tip_cycle_surface}">
+        <title>{tip_cycle_surface}</title>
+        <rect class="btn-bg" x="322" y="241" width="176" height="22" rx="6"
+              fill="{interface_badge_fill}" stroke="{interface_badge_stroke}" stroke-width="1.1" />
+        <text x="410" y="255.5" text-anchor="middle" fill="#f8fafc" font-size="10.3" font-weight="600">{interface_txt}</text>
+      </g>
     </g>
 
     <!-- Vertical Thermometer Gauge -->
@@ -578,35 +696,85 @@ def render_contact_schematic_html(
       <!-- Admissible temperature limit tick -->
       <line x1="858" y1="{ad_marker_y:.1f}" x2="888" y2="{ad_marker_y:.1f}"
             stroke="#f87171" stroke-width="1.6" stroke-dasharray="3 2" />
-      <text x="873" y="256" text-anchor="middle" fill="#f8fafc" font-size="10" font-weight="700">{temp_val_txt}</text>
+      <text x="873" y="256" text-anchor="middle" fill="#f8fafc" font-size="10" font-weight="700">{thermo_temp_txt}</text>
     </g>
 
     <!-- Bottom Live Telemetry Strip -->
     <g id="telemetry-strip">
+      <!-- Force Fc card with − / + step buttons -->
       <rect x="14" y="282" width="170" height="66" rx="8" fill="#111c33" stroke="#24344d" stroke-width="1" />
       <text x="26" y="303" fill="#94a3b8" font-size="11" font-weight="600">{force_hdr}</text>
-      <text x="26" y="330" fill="#38bdf8" font-size="17" font-weight="700">{force_val_txt}</text>
+      <text x="26" y="332" fill="#38bdf8" font-size="17" font-weight="700">{force_val_txt}</text>
+      <g id="btn-card-force-dec" class="svg-btn" data-action="force_dec" role="button" tabindex="0"
+         aria-label="{tip_force_dec}">
+        <title>{tip_force_dec}</title>
+        <rect class="btn-bg" x="130" y="290" width="22" height="22" rx="5" fill="#172542" stroke="#38bdf8" stroke-width="1" />
+        <text x="141" y="305.5" text-anchor="middle" fill="#e0f2fe" font-size="14" font-weight="700">−</text>
+      </g>
+      <g id="btn-card-force-inc" class="svg-btn" data-action="force_inc" role="button" tabindex="0"
+         aria-label="{tip_force_inc}">
+        <title>{tip_force_inc}</title>
+        <rect class="btn-bg" x="156" y="290" width="22" height="22" rx="5" fill="#172542" stroke="#38bdf8" stroke-width="1" />
+        <text x="167" y="305.5" text-anchor="middle" fill="#e0f2fe" font-size="14" font-weight="700">+</text>
+      </g>
 
+      <!-- Current I card with − / + step buttons -->
       <rect x="194" y="282" width="170" height="66" rx="8" fill="#111c33" stroke="#24344d" stroke-width="1" />
       <text x="206" y="303" fill="#94a3b8" font-size="11" font-weight="600">{current_hdr}</text>
-      <text x="206" y="330" fill="#7dd3fc" font-size="17" font-weight="700">{current_val_txt}</text>
+      <text x="206" y="332" fill="#7dd3fc" font-size="17" font-weight="700">{current_val_txt}</text>
+      <g id="btn-card-current-dec" class="svg-btn" data-action="current_dec" role="button" tabindex="0"
+         aria-label="{tip_current_dec}">
+        <title>{tip_current_dec}</title>
+        <rect class="btn-bg" x="310" y="290" width="22" height="22" rx="5" fill="#172542" stroke="#7dd3fc" stroke-width="1" />
+        <text x="321" y="305.5" text-anchor="middle" fill="#e0f2fe" font-size="14" font-weight="700">−</text>
+      </g>
+      <g id="btn-card-current-inc" class="svg-btn" data-action="current_inc" role="button" tabindex="0"
+         aria-label="{tip_current_inc}">
+        <title>{tip_current_inc}</title>
+        <rect class="btn-bg" x="336" y="290" width="22" height="22" rx="5" fill="#172542" stroke="#7dd3fc" stroke-width="1" />
+        <text x="347" y="305.5" text-anchor="middle" fill="#e0f2fe" font-size="14" font-weight="700">+</text>
+      </g>
 
+      <!-- Derived telemetry cards -->
       <rect x="374" y="282" width="170" height="66" rx="8" fill="#111c33" stroke="#24344d" stroke-width="1" />
       <text x="386" y="303" fill="#94a3b8" font-size="11" font-weight="600">{rc_hdr}</text>
-      <text x="386" y="330" fill="#fbbf24" font-size="17" font-weight="700">{rc_val_txt}</text>
+      <text x="386" y="332" fill="#fbbf24" font-size="17" font-weight="700">{rc_val_txt}</text>
 
       <rect x="554" y="282" width="170" height="66" rx="8" fill="#111c33" stroke="#24344d" stroke-width="1" />
       <text x="566" y="303" fill="#94a3b8" font-size="11" font-weight="600">{uc_hdr}</text>
-      <text x="566" y="330" fill="#c084fc" font-size="17" font-weight="700">{uc_val_txt}</text>
+      <text x="566" y="332" fill="#c084fc" font-size="17" font-weight="700">{uc_val_txt}</text>
 
       <rect x="734" y="282" width="172" height="66" rx="8" fill="#111c33" stroke="{accent_color}" stroke-width="1.2" />
       <text x="746" y="303" fill="#94a3b8" font-size="11" font-weight="600">{temp_hdr}</text>
-      <text x="746" y="330" fill="{glow_color}" font-size="17" font-weight="700">{temp_val_txt}</text>
+      <text x="746" y="332" fill="{glow_color}" font-size="17" font-weight="700">{temp_val_txt}</text>
     </g>
   </svg>
-</div>
+</div>"""
+
+
+def render_contact_schematic_html(
+    op: ContactOperatingPoint,
+    lang: Lang,
+    height_px: int = 360,
+) -> str:
+    """Render a self-contained animated HTML/SVG contact cross-section schematic."""
+    css = render_contact_schematic_css(height_px=height_px)
+    svg_markup = render_contact_schematic_svg(op, lang)
+    return f"""<!DOCTYPE html>
+<html lang="{_esc(lang)}">
+<head>
+<meta charset="utf-8" />
+<style>{css}</style>
+</head>
+<body>
+{svg_markup}
 </body>
 </html>"""
 
 
-__all__ = ["render_contact_schematic_html"]
+__all__ = [
+    "SCHEMATIC_ACTION_IDS",
+    "render_contact_schematic_css",
+    "render_contact_schematic_html",
+    "render_contact_schematic_svg",
+]

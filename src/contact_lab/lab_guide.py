@@ -122,8 +122,8 @@ _GUIDE_RO = LabGuideContent(
             number=7,
             title="Exportul datelor și redactarea concluziilor",
             instruction=(
-                "Completați observațiile în zona dedicată și descărcați setul de date în format CSV (.csv), "
-                "respectiv raportul complet al lucrării (.md / .html) pentru interpretarea rezultatelor."
+                "Completați observațiile în zona dedicată și descărcați setul de date și raportul lucrării "
+                "în format CSV (.csv) sau Excel (.xlsx) pentru interpretarea rezultatelor."
             ),
             stand_note="Echivalentul preluării fișierului .txt din folderul Test după apăsarea butonului «Stop».",
         ),
@@ -256,8 +256,8 @@ _GUIDE_EN = LabGuideContent(
             number=7,
             title="Exporting Measurements and Lab Report",
             instruction=(
-                "Enter your analytical notes in the student observations box and export the recorded table "
-                "as CSV (.csv) along with the full lab report (.md / .html)."
+                "Enter your analytical notes in the student observations box and export the recorded measurements "
+                "and laboratory report as CSV (.csv) or Excel (.xlsx)."
             ),
             stand_note="Mirrors exporting the recorded .txt data from the Test folder after pressing 'Stop'.",
         ),

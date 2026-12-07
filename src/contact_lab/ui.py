@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, MutableMapping
 import html
 import inspect
 import re
 from typing import Any
 
+import numpy as np
 import streamlit as st
 import streamlit.components.v1 as components
 
 from contact_lab.exports import (
     MeasurementRecord,
-    export_lab_report_html,
-    export_lab_report_markdown,
+    export_lab_report_excel,
     export_records_csv,
     record_from_operating_point,
     records_to_dataframe,
@@ -45,7 +46,6 @@ from contact_lab.physics import (
     ContactOperatingPoint,
     compute_electroerosion_operations,
     evaluate_operating_point,
-    generate_rc_vs_force_curves,
     generate_temperature_transient,
     generate_uc_vs_current_curve,
 )
@@ -54,7 +54,15 @@ from contact_lab.plots import (
     build_temperature_transient_figure,
     build_uc_vs_current_figure,
 )
-from contact_lab.schematic import render_contact_schematic_html
+from contact_lab.schematic import (
+    render_contact_schematic_css,
+    render_contact_schematic_html,
+    render_contact_schematic_svg,
+)
+
+SCHEMATIC_FORCE_STEP_N: float = 25.0
+SCHEMATIC_CURRENT_STEP_LAB_A: float = 5.0
+SCHEMATIC_CURRENT_STEP_EXT_A: float = 25.0
 
 _DEFAULTS: dict[str, Any] = {
     "lang": "ro",
@@ -69,8 +77,91 @@ _DEFAULTS: dict[str, Any] = {
     "fan_on": True,
     "log_scale": False,
     "records": [],
+    "rc_sampled_points": [],
     "student_notes": "",
 }
+
+_SCHEMATIC_COMPONENT_JS: str = """
+export default function(component) {
+  const { data, setTriggerValue, parentElement } = component;
+  let mount = parentElement.querySelector('.schematic-mount');
+  if (!mount) {
+    mount = document.createElement('div');
+    mount.className = 'schematic-mount';
+    parentElement.appendChild(mount);
+  }
+  mount._setTriggerValue = setTriggerValue;
+  if (!mount._seq) {
+    mount._seq = 0;
+  }
+
+  if (!mount._bound) {
+    mount._bound = true;
+    const fireAction = (action) => {
+      if (!action || typeof mount._setTriggerValue !== 'function') return;
+      mount._seq += 1;
+      mount._setTriggerValue('action', {
+        action,
+        nonce: `${Date.now()}-${mount._seq}-${Math.random().toString(36).slice(2)}`,
+      });
+    };
+
+    mount.addEventListener('click', (evt) => {
+      const target = evt.target && evt.target.closest ? evt.target.closest('[data-action]') : null;
+      if (!target || !mount.contains(target)) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      fireAction(target.getAttribute('data-action'));
+    });
+
+    mount.addEventListener('keydown', (evt) => {
+      if (evt.key !== 'Enter' && evt.key !== ' ') return;
+      const target = evt.target && evt.target.closest ? evt.target.closest('[data-action]') : null;
+      if (!target || !mount.contains(target)) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      fireAction(target.getAttribute('data-action'));
+    });
+  }
+
+  if (!data || typeof data.svgHtml !== 'string') {
+    return;
+  }
+  if (mount._lastHtml === data.svgHtml) {
+    return;
+  }
+
+  const root = parentElement.getRootNode ? parentElement.getRootNode() : document;
+  const activeEl = root && root.activeElement ? root.activeElement : null;
+  const focusedId = activeEl && mount.contains(activeEl) && activeEl.id ? activeEl.id : null;
+
+  mount.innerHTML = data.svgHtml;
+  mount._lastHtml = data.svgHtml;
+
+  if (focusedId) {
+    const escapedId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(focusedId) : focusedId;
+    const nextFocus = mount.querySelector(`#${escapedId}`);
+    if (nextFocus && typeof nextFocus.focus === 'function') {
+      nextFocus.focus({ preventScroll: true });
+    }
+  }
+}
+"""
+
+_SCHEMATIC_COMPONENT: Any = None
+
+
+def _get_schematic_component() -> Any:
+    global _SCHEMATIC_COMPONENT
+    if _SCHEMATIC_COMPONENT is None and hasattr(st, "components") and hasattr(st.components, "v2"):
+        _SCHEMATIC_COMPONENT = st.components.v2.component(
+            "contact_lab_interactive_schematic",
+            html='<div class="schematic-mount"></div>',
+            css=render_contact_schematic_css(height_px=360),
+            js=_SCHEMATIC_COMPONENT_JS,
+            isolate_styles=True,
+        )
+    return _SCHEMATIC_COMPONENT
 
 _SWEEP_FORCE_STEPS_N: tuple[float, ...] = (10.0, 25.0, 50.0, 100.0, 200.0, 350.0, 500.0)
 
@@ -177,17 +268,225 @@ def _init_and_clamp_session_state() -> None:
     st.session_state["notes_area"] = student_notes
 
 
-def _evaluate_current_state() -> ContactOperatingPoint:
+def _evaluate_state(state: Mapping[str, Any]) -> ContactOperatingPoint:
     return evaluate_operating_point(
-        material=st.session_state["material_id"],
-        force_n=float(st.session_state["force_n"]),
-        current_a=float(st.session_state["current_a"]),
-        surface=st.session_state["surface"],
-        direction=st.session_state["direction"],
-        peak_force_n=float(st.session_state["peak_force_n"]),
-        ambient_temp_c=float(st.session_state["ambient_temp_c"]),
-        fan_on=bool(st.session_state["fan_on"]),
+        material=str(state["material_id"]),
+        force_n=float(state["force_n"]),
+        current_a=float(state["current_a"]),
+        surface=state["surface"],
+        direction=state["direction"],
+        peak_force_n=float(state["peak_force_n"]),
+        ambient_temp_c=float(state["ambient_temp_c"]),
+        fan_on=bool(state["fan_on"]),
     )
+
+
+def _evaluate_current_state() -> ContactOperatingPoint:
+    return _evaluate_state(st.session_state)
+
+
+def _prune_descending_samples_for_peak(
+    state: MutableMapping[str, Any],
+    material_id: str,
+    surface: SurfaceCondition,
+    peak_force_n: float,
+) -> None:
+    """Drop stale descending samples for (material, surface) computed at a different Fc,max."""
+    target_peak = float(peak_force_n)
+    samples: list[dict[str, Any]] = list(state.get("rc_sampled_points", []))
+    filtered = [
+        pt
+        for pt in samples
+        if not (
+            pt["material_id"] == material_id
+            and pt["surface"] == surface
+            and pt["direction"] == "decreasing"
+            and (
+                abs(float(pt.get("peak_force_n", target_peak)) - target_peak) > 1e-6
+                or float(pt["force_n"]) > target_peak + 1e-6
+            )
+        )
+    ]
+    if len(filtered) != len(samples):
+        state["rc_sampled_points"] = filtered
+
+
+def record_sampled_force_point(
+    state: MutableMapping[str, Any],
+    op: ContactOperatingPoint,
+) -> None:
+    """Append or update a student-set (Fc, Rc) sample for progressive Rc(Fc) plotting."""
+    if op.direction == "decreasing":
+        _prune_descending_samples_for_peak(state, op.material_id, op.surface, float(op.peak_force_n))
+
+    samples: list[dict[str, Any]] = list(state.get("rc_sampled_points", []))
+    entry = {
+        "material_id": op.material_id,
+        "surface": op.surface,
+        "direction": op.direction,
+        "force_n": float(op.force_n),
+        "peak_force_n": float(op.peak_force_n),
+        "r_c_ohm": float(op.r_c_ohm),
+    }
+    key = (op.material_id, op.surface, op.direction, round(float(op.force_n), 4))
+    for idx, existing in enumerate(samples):
+        existing_key = (
+            existing["material_id"],
+            existing["surface"],
+            existing["direction"],
+            round(float(existing["force_n"]), 4),
+        )
+        if existing_key == key:
+            samples[idx] = entry
+            state["rc_sampled_points"] = samples
+            return
+    samples.append(entry)
+    state["rc_sampled_points"] = samples
+
+
+def reconcile_reversal_on_unload(state: MutableMapping[str, Any]) -> None:
+    """Align reversal peak Fc,max with reached ascending peak and anchor hysteresis turn."""
+    cur_force = float(state["force_n"])
+    mat_id = str(state["material_id"])
+    surface = state["surface"]
+    existing_asc = [
+        pt
+        for pt in state.get("rc_sampled_points", [])
+        if pt["material_id"] == mat_id
+        and pt["surface"] == surface
+        and pt["direction"] == "increasing"
+    ]
+    if existing_asc:
+        peak = min(
+            STAND_FORCE_MAX_N,
+            max(cur_force, max(float(pt["force_n"]) for pt in existing_asc)),
+        )
+        state["peak_force_n"] = peak
+        _prune_descending_samples_for_peak(state, mat_id, surface, peak)
+        if abs(cur_force - peak) < 1e-6:
+            state["force_n"] = cur_force
+            record_sampled_force_point(state, _evaluate_state(state))
+    else:
+        peak = min(
+            STAND_FORCE_MAX_N,
+            max(float(state["peak_force_n"]), cur_force),
+        )
+        state["peak_force_n"] = peak
+        _prune_descending_samples_for_peak(state, mat_id, surface, peak)
+
+
+def build_student_rc_curves(
+    sampled_points: list[dict[str, Any]],
+    material_id: str,
+    surface: SurfaceCondition,
+) -> dict[str, np.ndarray]:
+    """Assemble sorted ascending and descending Rc(Fc) arrays strictly from student-set Fc values."""
+    asc = sorted(
+        (
+            pt
+            for pt in sampled_points
+            if pt["material_id"] == material_id
+            and pt["surface"] == surface
+            and pt["direction"] == "increasing"
+        ),
+        key=lambda pt: float(pt["force_n"]),
+    )
+    desc = sorted(
+        (
+            pt
+            for pt in sampled_points
+            if pt["material_id"] == material_id
+            and pt["surface"] == surface
+            and pt["direction"] == "decreasing"
+        ),
+        key=lambda pt: float(pt["force_n"]),
+    )
+    return {
+        "force_asc": np.array([float(pt["force_n"]) for pt in asc], dtype=float),
+        "rc_asc": np.array([float(pt["r_c_ohm"]) for pt in asc], dtype=float),
+        "force_desc": np.array([float(pt["force_n"]) for pt in desc], dtype=float),
+        "rc_desc": np.array([float(pt["r_c_ohm"]) for pt in desc], dtype=float),
+    }
+
+
+def apply_schematic_action(state: MutableMapping[str, Any], action: str) -> bool:
+    """Apply an interactive schematic button action directly onto canonical stand state."""
+    if action == "force_inc":
+        new_force = min(
+            STAND_FORCE_MAX_N,
+            max(STAND_FORCE_MIN_N, float(state["force_n"]) + SCHEMATIC_FORCE_STEP_N),
+        )
+        state["direction"] = "increasing"
+        state["force_n"] = new_force
+        state["peak_force_n"] = min(
+            STAND_FORCE_MAX_N,
+            max(float(state["peak_force_n"]), new_force),
+        )
+        record_sampled_force_point(state, _evaluate_state(state))
+        return True
+
+    if action == "force_dec":
+        cur_force = float(state["force_n"])
+        was_increasing = state["direction"] == "increasing"
+        state["direction"] = "decreasing"
+        if was_increasing:
+            reconcile_reversal_on_unload(state)
+        new_force = max(STAND_FORCE_MIN_N, cur_force - SCHEMATIC_FORCE_STEP_N)
+        state["force_n"] = new_force
+        record_sampled_force_point(state, _evaluate_state(state))
+        return True
+
+    if action == "toggle_fan":
+        state["fan_on"] = not bool(state["fan_on"])
+        return True
+
+    if action == "current_inc":
+        stand_mode: StandMode = "extended" if state["stand_mode"] == "extended" else "lab_stand"
+        max_i = _active_current_max(stand_mode)
+        step_i = SCHEMATIC_CURRENT_STEP_LAB_A if stand_mode == "lab_stand" else SCHEMATIC_CURRENT_STEP_EXT_A
+        state["current_a"] = min(max_i, max(0.0, float(state["current_a"]) + step_i))
+        return True
+
+    if action == "current_dec":
+        stand_mode = "extended" if state["stand_mode"] == "extended" else "lab_stand"
+        step_i = SCHEMATIC_CURRENT_STEP_LAB_A if stand_mode == "lab_stand" else SCHEMATIC_CURRENT_STEP_EXT_A
+        state["current_a"] = max(0.0, float(state["current_a"]) - step_i)
+        return True
+
+    if action == "cycle_material":
+        mat_ids = list(MATERIALS.keys())
+        cur_mat = str(state["material_id"])
+        idx = mat_ids.index(cur_mat) if cur_mat in mat_ids else 0
+        state["material_id"] = mat_ids[(idx + 1) % len(mat_ids)]
+        return True
+
+    if action == "cycle_surface":
+        surfs = list(SURFACE_CONDITIONS)
+        cur_surf = str(state["surface"])
+        idx = surfs.index(cur_surf) if cur_surf in surfs else 0
+        state["surface"] = surfs[(idx + 1) % len(surfs)]
+        return True
+
+    return False
+
+
+def _on_schematic_action() -> None:
+    comp_state = st.session_state.get("contact_schematic")
+    payload: Any = None
+    if isinstance(comp_state, Mapping):
+        payload = comp_state.get("action")
+    elif comp_state is not None:
+        payload = getattr(comp_state, "action", None)
+    if not isinstance(payload, Mapping):
+        return
+    action = payload.get("action")
+    nonce = payload.get("nonce")
+    if not isinstance(action, str):
+        return
+    if nonce is not None and st.session_state.get("_last_schematic_nonce") == nonce:
+        return
+    st.session_state["_last_schematic_nonce"] = nonce
+    apply_schematic_action(st.session_state, action)
 
 
 def _on_lang_change() -> None:
@@ -210,25 +509,37 @@ def _on_surface_change() -> None:
 
 
 def _on_direction_change() -> None:
-    st.session_state["direction"] = st.session_state["direction_radio"]
+    prev_dir = st.session_state.get("direction", "increasing")
+    new_dir = st.session_state["direction_radio"]
+    st.session_state["direction"] = new_dir
+    if prev_dir == "increasing" and new_dir == "decreasing":
+        reconcile_reversal_on_unload(st.session_state)
 
 
 def _on_force_slider_change() -> None:
     val = min(STAND_FORCE_MAX_N, max(STAND_FORCE_MIN_N, float(st.session_state["force_slider"])))
     st.session_state["force_n"] = val
     st.session_state["peak_force_n"] = max(float(st.session_state["peak_force_n"]), val)
+    record_sampled_force_point(st.session_state, _evaluate_current_state())
 
 
 def _on_force_num_change() -> None:
     val = min(STAND_FORCE_MAX_N, max(STAND_FORCE_MIN_N, float(st.session_state["force_num"])))
     st.session_state["force_n"] = val
     st.session_state["peak_force_n"] = max(float(st.session_state["peak_force_n"]), val)
+    record_sampled_force_point(st.session_state, _evaluate_current_state())
 
 
 def _on_peak_force_change() -> None:
     force_n = float(st.session_state["force_n"])
     val = min(STAND_FORCE_MAX_N, max(force_n, float(st.session_state["peak_force_slider"])))
     st.session_state["peak_force_n"] = val
+    _prune_descending_samples_for_peak(
+        st.session_state,
+        str(st.session_state["material_id"]),
+        st.session_state["surface"],
+        val,
+    )
 
 
 def _on_current_slider_change() -> None:
@@ -271,6 +582,17 @@ def _on_reset_stand() -> None:
         "log_scale",
     ):
         st.session_state[key] = _DEFAULTS[key]
+    st.session_state["rc_sampled_points"] = []
+
+
+def _on_clear_rc_plot() -> None:
+    mat_id = str(st.session_state["material_id"])
+    surface = st.session_state["surface"]
+    st.session_state["rc_sampled_points"] = [
+        pt
+        for pt in st.session_state.get("rc_sampled_points", [])
+        if not (pt["material_id"] == mat_id and pt["surface"] == surface)
+    ]
 
 
 def _append_hysteresis_loop_records() -> None:
@@ -302,7 +624,22 @@ def _append_hysteresis_loop_records() -> None:
             fan_on=fan_on,
         )
         records.append(record_from_operating_point(next_idx, op_pt))
+        record_sampled_force_point(st.session_state, op_pt)
         next_idx += 1
+
+    # Anchor reversal peak on descending branch so hysteresis loop closes cleanly
+    if desc_forces:
+        op_peak_desc = evaluate_operating_point(
+            material=mat_id,
+            force_n=peak,
+            current_a=current_a,
+            surface=surface,
+            direction="decreasing",
+            peak_force_n=peak,
+            ambient_temp_c=ambient_temp_c,
+            fan_on=fan_on,
+        )
+        record_sampled_force_point(st.session_state, op_peak_desc)
 
     for f_n in desc_forces:
         op_pt = evaluate_operating_point(
@@ -316,6 +653,7 @@ def _append_hysteresis_loop_records() -> None:
             fan_on=fan_on,
         )
         records.append(record_from_operating_point(next_idx, op_pt))
+        record_sampled_force_point(st.session_state, op_pt)
         next_idx += 1
 
     st.session_state["records"] = records
@@ -334,6 +672,7 @@ def _on_record_point() -> None:
     next_idx = (records[-1].index + 1) if records else 1
     records.append(record_from_operating_point(next_idx, op))
     st.session_state["records"] = records
+    record_sampled_force_point(st.session_state, op)
 
 
 def _on_record_loop() -> None:
@@ -929,11 +1268,22 @@ def _render_kpis(
 def _render_schematic(lang: Lang, op: ContactOperatingPoint, u_labels: dict[str, str]) -> None:
     st.subheader(u_labels["schematic_header"])
     st.caption(u_labels["schematic_caption"])
-    schematic_html = render_contact_schematic_html(op, lang, height_px=360)
-    if hasattr(st, "iframe"):
-        st.iframe(schematic_html, width="stretch", height=360)
+    comp = _get_schematic_component()
+    if comp is not None:
+        svg_html = render_contact_schematic_svg(op, lang)
+        comp(
+            key="contact_schematic",
+            data={"svgHtml": svg_html},
+            width="stretch",
+            height=360,
+            on_action_change=_on_schematic_action,
+        )
     else:
-        components.html(schematic_html, height=360)
+        schematic_html = render_contact_schematic_html(op, lang, height_px=360)
+        if hasattr(st, "iframe"):
+            st.iframe(schematic_html, width="stretch", height=360)
+        else:
+            components.html(schematic_html, height=360)
 
 
 def _render_plots(
@@ -943,22 +1293,15 @@ def _render_plots(
     u_labels: dict[str, str],
 ) -> None:
     st.subheader(u_labels["plots_header"])
-    st.checkbox(
-        u_labels["log_scale_label"],
-        key="log_scale_cb",
-        on_change=_on_log_scale_change,
-    )
 
     records: list[MeasurementRecord] = list(st.session_state["records"])
-    active_i_max = _active_current_max(st.session_state["stand_mode"])
+    matching_records = [
+        rec for rec in records if rec.material_id == mat.id and rec.surface == op.surface
+    ]
+    sampled_points: list[dict[str, Any]] = list(st.session_state.get("rc_sampled_points", []))
+    rc_curves = build_student_rc_curves(sampled_points, mat.id, op.surface)
 
-    rc_curves = generate_rc_vs_force_curves(
-        material=mat,
-        surface=op.surface,
-        peak_force_n=op.peak_force_n,
-        f_min_n=STAND_FORCE_MIN_N,
-        f_max_n=STAND_FORCE_MAX_N,
-    )
+    active_i_max = _active_current_max(st.session_state["stand_mode"])
     uc_curve = generate_uc_vs_current_curve(
         r_c_ohm=op.r_c_ohm,
         i_max_a=active_i_max,
@@ -974,12 +1317,37 @@ def _render_plots(
     )
 
     with tab_rc:
+        n_asc = len(rc_curves["force_asc"])
+        n_desc = len(rc_curves["force_desc"])
+        n_total = n_asc + n_desc
+
+        rc_ctrl_left, rc_ctrl_right = st.columns([2.4, 1.0], vertical_alignment="center")
+        with rc_ctrl_left:
+            st.checkbox(
+                u_labels["log_scale_label"],
+                key="log_scale_cb",
+                on_change=_on_log_scale_change,
+            )
+        with rc_ctrl_right:
+            st.button(
+                u_labels["clear_rc_plot_btn"],
+                key="clear_rc_plot_btn",
+                on_click=_on_clear_rc_plot,
+                disabled=(n_total == 0),
+                **_stretch_kwargs(_BTN_USES_WIDTH),
+            )
+        st.caption(
+            f"{u_labels['rc_points_count_label']}: {n_total} (↑ {n_asc} · ↓ {n_desc})"
+        )
+
         fig_rc = build_rc_vs_force_figure(
             rc_curves,
             op,
             lang,
-            recorded_points=records,
+            recorded_points=matching_records,
             log_scale=bool(st.session_state["log_scale"]),
+            show_curve_markers=True,
+            x_range=(0.0, STAND_FORCE_MAX_N + 20.0),
         )
         st.plotly_chart(fig_rc, key="plot_rc_force", **_stretch_kwargs(_PLOTLY_USES_WIDTH))
 
@@ -1054,10 +1422,9 @@ def _render_student_lab_mode(
 
         notes = str(st.session_state["student_notes"])
         csv_bytes = export_records_csv(records, lang)
-        md_report = export_lab_report_markdown(records, op, lang, student_notes=notes)
-        html_report = export_lab_report_html(records, op, lang, student_notes=notes)
+        excel_bytes = export_lab_report_excel(records, op, lang, student_notes=notes)
 
-        dl1, dl2, dl3 = st.columns(3)
+        dl1, dl2 = st.columns(2)
         with dl1:
             st.download_button(
                 label=u_labels["export_csv_btn"],
@@ -1069,20 +1436,11 @@ def _render_student_lab_mode(
             )
         with dl2:
             st.download_button(
-                label=u_labels["export_md_btn"],
-                data=md_report.encode("utf-8"),
-                file_name=f"contact_lab_report_{lang}.md",
-                mime="text/markdown",
-                key="download_md_btn",
-                **_stretch_kwargs(_DL_USES_WIDTH),
-            )
-        with dl3:
-            st.download_button(
-                label=u_labels["export_html_btn"],
-                data=html_report.encode("utf-8"),
-                file_name=f"contact_lab_report_{lang}.html",
-                mime="text/html",
-                key="download_html_btn",
+                label=u_labels["export_excel_btn"],
+                data=excel_bytes,
+                file_name=f"contact_lab_report_{lang}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download_excel_btn",
                 **_stretch_kwargs(_DL_USES_WIDTH),
             )
 
@@ -1156,4 +1514,13 @@ def run_app() -> None:
     _render_student_lab_mode(lang, op, u_labels)
 
 
-__all__ = ["run_app"]
+__all__ = [
+    "SCHEMATIC_CURRENT_STEP_EXT_A",
+    "SCHEMATIC_CURRENT_STEP_LAB_A",
+    "SCHEMATIC_FORCE_STEP_N",
+    "apply_schematic_action",
+    "build_student_rc_curves",
+    "reconcile_reversal_on_unload",
+    "record_sampled_force_point",
+    "run_app",
+]
